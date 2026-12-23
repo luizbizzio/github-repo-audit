@@ -1,0 +1,30 @@
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # PSScriptAnalyzer already comes with the GitHub runner
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $found = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1)
+          foreach ($f in $found) {
+            "::error file=$($f.ScriptName),line=$($f.Line)::$($f.RuleName): $($f.Message)"
+          }
+          if ($found.Count) { exit 1 }
+          "No findings."
