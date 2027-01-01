@@ -1,14 +1,11 @@
 name: Lint
-
 on:
   push:
-    branches: [main]
+    branches: [main, 'feature/v1.1.0']
   pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   lint:
     runs-on: windows-latest
@@ -17,7 +14,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       # PSScriptAnalyzer already comes with the GitHub runner
       - name: PSScriptAnalyzer
         shell: pwsh
@@ -28,3 +24,9 @@ jobs:
           }
           if ($found.Count) { exit 1 }
           "No findings."
+      - name: Regression tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: ./tests/repo-audit.tests.ps1
+      - name: Regression tests (PowerShell 7)
+        shell: pwsh
+        run: ./tests/repo-audit.tests.ps1

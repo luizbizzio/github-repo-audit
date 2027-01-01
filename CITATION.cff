@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use GitHub Repo Audit, please cite it using this metadata."
+title: "GitHub Repo Audit"
+type: software
+authors:
+  - given-names: Luiz
+    family-names: Bizzio
+    orcid: "https://orcid.org/0009-0007-3653-0926"
+version: 1.1.0
+date-released: 2027-01-01
+license: Apache-2.0
+repository-code: "https://github.com/luizbizzio/github-repo-audit"
