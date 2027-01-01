@@ -18,7 +18,9 @@
 .PARAMETER List
   Print the full list instead of opening the results screen.
 .PARAMETER PublicOnly
-  Show only public repositories.
+  Audit only public repositories (overrides the saved visibility filter).
+.PARAMETER PrivateOnly
+  Audit only private repositories.
 .PARAMETER IncludeForks
   Also check forks.
 .PARAMETER IncludeArchived
@@ -41,13 +43,20 @@ param(
   [string[]]$Skip,
   [switch]$Menu,
   [switch]$List,
-  [switch]$PublicOnly,
+  [Alias("p")][switch]$PublicOnly,
+  [switch]$PrivateOnly,
   [switch]$IncludeForks,
   [switch]$IncludeArchived,
   [ValidateRange(1, 50)][int]$Threads = 32,
   [switch]$Install,
   [switch]$Uninstall
 )
+
+# Explicit command-line switches override preferences for this run, not the saved menu.
+$CommandFilters = @{}
+foreach ($key in "PublicOnly", "PrivateOnly", "IncludeForks", "IncludeArchived") {
+  if ($PSBoundParameters.ContainsKey($key)) { $CommandFilters[$key] = [bool]$PSBoundParameters[$key] }
+}
 
 # ---------- Reading API answers ----------
 # A check returns $true (on), $false (off) or a text saying why it is unknown.
@@ -74,6 +83,135 @@ function Read-SecuritySetting($Answer, [string]$Name) {
   }
 }
 
+# ---------- New check helpers ----------
+
+function Get-FilterDefaults {
+  @{ Public = $true; Private = $true; Active = $true; Archived = $false; Source = $true; Forked = $false }
+}
+
+$FilterLabels = [ordered]@{
+  Public = "Public repositories"; Private = "Private repositories"
+  Active = "Active repositories"; Archived = "Archived repositories"
+  Source = "Source repositories"; Forked = "Forked repositories"
+}
+
+function Get-EffectiveFilters($Saved, [bool]$PublicView, [bool]$ExplicitRepos) {
+  $result = $Saved.Clone()
+  # A named -Repo keeps the original ability to explicitly inspect an archive or fork.
+  if ($ExplicitRepos) { $result.Public = $true; $result.Private = $true; $result.Active = $true; $result.Archived = $true; $result.Source = $true; $result.Forked = $true }
+  if ($CommandFilters.ContainsKey("IncludeArchived")) { $result.Archived = $CommandFilters.IncludeArchived }
+  if ($CommandFilters.ContainsKey("IncludeForks")) { $result.Forked = $CommandFilters.IncludeForks }
+  if ($CommandFilters.PrivateOnly) { $result.Public = $false; $result.Private = $true }
+  if ($PublicView) { $result.Public = $true; $result.Private = $false }
+  $result
+}
+
+function Test-RepositoryFilter($Repository, $Filters) {
+  $visibility = if ($Repository.isPrivate) { "Private" } else { "Public" }
+  $lifecycle = if ($Repository.isArchived) { "Archived" } else { "Active" }
+  $origin = if ($Repository.isFork) { "Forked" } else { "Source" }
+  $Filters[$visibility] -and $Filters[$lifecycle] -and $Filters[$origin]
+}
+
+function Test-BranchName([string]$Name) {
+  # Git reference restrictions; names are literal, not shell expressions.
+  -not [string]::IsNullOrWhiteSpace($Name) -and $Name -notmatch '[\x00-\x20\x7f~^:?*\[\\]' -and
+    $Name -notmatch '(^[-/]|/$|\.$|\.\.|//|@\{|(^|/)\.|\.lock($|/))' -and $Name -cne "@"
+}
+
+function New-CheckResult($Value, [string]$Detail = "", [string]$Why = "") {
+  @{ Value = $Value; Detail = $Detail; Why = $Why }
+}
+
+function Get-BlobNames($Tree) {
+  @($Tree.entries | Where-Object { $_ -and $_.type -eq "blob" } | ForEach-Object { $_.name })
+}
+
+function Test-LocalTemplate($Repository, [string]$Kind) {
+  if (-not $Repository.defaultBranchRef) { return $false }
+  switch ($Kind) {
+    "Issue" {
+      $names = @(Get-BlobNames $Repository.issueForms)
+      if (@($names | Where-Object { $_ -match '\.(md|ya?ml)$' -and $_ -notmatch '^config\.ya?ml$' }).Count) { return $true }
+      return @($Repository.Files -match '^issue_template\.md$').Count -gt 0
+    }
+    "Discussion" { return @(Get-BlobNames $Repository.discussionForms | Where-Object { $_ -match '\.ya?ml$' }).Count -gt 0 }
+    "PullRequest" {
+      if (@($Repository.Files -match '^pull_request_template\.md$').Count) { return $true }
+      $names = @(@(Get-BlobNames $Repository.prRoot) + @(Get-BlobNames $Repository.prGitHub) + @(Get-BlobNames $Repository.prDocs))
+      return @($names -match '\.md$').Count -gt 0
+    }
+  }
+}
+
+function Read-Template($Repository, [string]$Kind) {
+  if ($Kind -eq "Issue" -and -not $Repository.hasIssuesEnabled) { return "not applicable: Issues disabled" }
+  if ($Kind -eq "Discussion" -and -not $Repository.hasDiscussionsEnabled) { return "not applicable: Discussions disabled" }
+  if ($Kind -eq "PullRequest" -and -not $Repository.hasPullRequestsEnabled) { return "not applicable: pull requests disabled" }
+  if (Test-LocalTemplate $Repository $Kind) { return $true }
+  # Local issue configuration or local template directories can override account defaults.
+  # A config.yml by itself is not a template.
+  if ($Kind -eq "Issue" -and $Repository.issueForms) { return $false }
+  if ($Repository.name -eq ".github") { return $false }
+  if ($script:SharedTemplatesUnknown) { return "account templates could not be verified" }
+  if ($script:SharedTemplates -and (Test-LocalTemplate $script:SharedTemplates $Kind)) {
+    return New-CheckResult $true "Inherited from the public .github repository"
+  }
+  $false
+}
+
+function Read-CodeQLHealth($Repository, $Answer, $Setup, $WorkflowHealth) {
+  if (-not $Repository.defaultBranchRef) { return "empty repository" }
+  $failure = Read-Answer $Answer { param($b) $true }
+  if ($failure -is [string]) {
+    if ($WorkflowHealth -and $WorkflowHealth.Failures.Count) { return New-CheckResult $false ($WorkflowHealth.Failures -join "; ") }
+    return $failure
+  }
+  $analyses = @($Answer.Body | Where-Object { $_ })
+  $configured = $Setup.Status -eq 200 -and $Setup.Body.state -eq "configured"
+  $languages = if ($configured) { @($Setup.Body.languages) } else { @() }
+  $problems = @()
+  $uncertain = @()
+  $seen = @()
+  # GitHub orders analyses newest first. Check each category, not merely the last run.
+  foreach ($group in ($analyses | Group-Object { if ($_.category) { $_.category } else { "$($_.analysis_key) $($_.environment)" } })) {
+    $latest = $group.Group | Sort-Object created_at, id -Descending | Select-Object -First 1
+    $category = if ($latest.category) { $latest.category } else { "uncategorized" }
+    $lang = $null
+    if ($category -match '(^|/)language:([^/]+)$') { $lang = $Matches[2] }
+    $isDefault = $category -match '^/?language:[^/]+$'
+    if ($isDefault -and $lang) { $seen += $lang }
+    if ($latest.error) { $problems += "${category}: $($latest.error)" }
+    if ($latest.warning) { $problems += "${category}: $($latest.warning)" }
+    if ($configured -and $isDefault -and $lang -and $lang -notin $languages) {
+      $problems += "${category}: no longer in default setup (possibly stale)"
+    }
+  }
+  if ($WorkflowHealth -and $WorkflowHealth.Failures.Count) { $problems += $WorkflowHealth.Failures }
+  if ($configured -and -not $Answer.Truncated) {
+    foreach ($lang in $languages) { if ($lang -notin $seen) { $uncertain += "no reported default analysis for $lang" } }
+  }
+  if ($Answer.Truncated) { $uncertain += "analysis history incomplete" }
+  if ($WorkflowHealth -and $WorkflowHealth.Unknown.Count) { $uncertain += $WorkflowHealth.Unknown }
+  if ($Setup.Status -ne 200) { $uncertain += "default setup not verified" }
+  if ($problems.Count) { return New-CheckResult $false (($problems | Select-Object -Unique) -join "; ") }
+  if (-not $analyses.Count) {
+    if ($uncertain.Count) { return ($uncertain -join "; ") }
+    if ($configured) { return New-CheckResult $false "CodeQL configured but no analysis reported" }
+    return "no CodeQL analysis reported"
+  }
+  if ($uncertain.Count) { return (($uncertain | Select-Object -Unique) -join "; ") }
+  $true
+}
+
+function Read-WorkflowHealth($Health) {
+  if (-not $Health) { return "workflow status not available" }
+  if ($Health.Failures.Count) { return New-CheckResult $false ($Health.Failures -join "; ") }
+  if ($Health.Unknown.Count) { return ($Health.Unknown -join "; ") }
+  if (-not $Health.WorkflowCount) { return "no active workflows" }
+  $true
+}
+
 # ---------- Checks ----------
 # Id      name used in -Only, -Skip and the config file
 # Default on = should be there, off = should not be there, ignore = not checked
@@ -97,6 +235,12 @@ $Checks = @(
      On = "Is a template repository"; Off = "Is not a template repository"; Fix = "/settings"
      Test = { param($r, $a) $r.isTemplate } }
 
+  @{ Group = "About"; Id = "DefaultBranch"; Label = "Default branch"; Default = "on"
+     On = "Default branch matches preference"; Off = "Default branch differs from preference"; Fix = "/settings"
+     Test = { param($r, $a)
+       if (-not $r.defaultBranchRef) { return "empty repository" }
+       New-CheckResult ($r.defaultBranchRef.name -ceq $Settings.ExpectedDefaultBranch) ("Actual: {0}; expected: {1}" -f $r.defaultBranchRef.name, $Settings.ExpectedDefaultBranch) } }
+
   # Files
   @{ Group = "Files"; Id = "README"; Label = "README"; Default = "on"
      On = "Has README"; Off = "No README"; Fix = "/new/{b}?filename=README.md"
@@ -117,7 +261,36 @@ $Checks = @(
      On = "Has FUNDING.yml"; Off = "No FUNDING.yml"; Fix = "/new/{b}?filename=.github/FUNDING.yml"
      Test = { param($r, $a) @($r.fundingLinks | Where-Object { $_ }).Count -gt 0 } }
 
+  @{ Group = "Files"; Id = "Citation"; Label = "CITATION.cff"; Default = "ignore"
+     On = "Has CITATION.cff"; Off = "No CITATION.cff"; Fix = "/new/{b}?filename=CITATION.cff"
+     Test = { param($r, $a) "CITATION.cff" -cin (Get-BlobNames $r.root) } }
+  @{ Group = "Files"; Id = "IssueTemplates"; Label = "Issue templates"; Default = "on"
+     On = "Has issue templates"; Off = "No issue templates"; Fix = "/issues/templates/edit"
+     Test = { param($r, $a) Read-Template $r "Issue" } }
+  @{ Group = "Files"; Id = "DiscussionTemplates"; Label = "Discussion templates"; Default = "ignore"
+     On = "Has discussion templates"; Off = "No discussion templates"; Fix = "/new/{b}?filename=.github/DISCUSSION_TEMPLATE/general.yml"
+     Test = { param($r, $a) Read-Template $r "Discussion" } }
+  @{ Group = "Files"; Id = "PullRequestTemplate"; Label = "Pull request template"; Default = "on"
+     On = "Has pull request template"; Off = "No pull request template"; Fix = "/new/{b}?filename=.github/PULL_REQUEST_TEMPLATE.md"
+     Test = { param($r, $a) Read-Template $r "PullRequest" } }
+  @{ Group = "Files"; Id = "Changelog"; Label = "CHANGELOG.md"; Default = "ignore"
+     On = "Has changelog"; Off = "No changelog"; Fix = "/new/{b}?filename=CHANGELOG.md"
+     Test = { param($r, $a) "CHANGELOG.md" -in (Get-BlobNames $r.root) } }
+  @{ Group = "Files"; Id = "Gitignore"; Label = ".gitignore"; Default = "ignore"
+     On = "Has .gitignore"; Off = "No .gitignore"; Fix = "/new/{b}?filename=.gitignore"
+     Test = { param($r, $a) ".gitignore" -cin (Get-BlobNames $r.root) } }
+  @{ Group = "Files"; Id = "EditorConfig"; Label = ".editorconfig"; Default = "ignore"
+     On = "Has .editorconfig"; Off = "No .editorconfig"; Fix = "/new/{b}?filename=.editorconfig"
+     Test = { param($r, $a) ".editorconfig" -cin (Get-BlobNames $r.root) } }
+  @{ Group = "Files"; Id = "DependabotConfig"; Label = "Dependabot configuration"; Default = "ignore"
+     On = "Has Dependabot configuration"; Off = "No Dependabot configuration"; Fix = "/new/{b}?filename=.github/dependabot.yml"
+     Test = { param($r, $a) "dependabot.yml" -cin (Get-BlobNames $r.github) } }
+
   # Features
+  @{ Group = "Features"; Id = "HasActions"; Label = "GitHub Actions"; Default = "ignore"
+     On = "GitHub Actions is ON"; Off = "GitHub Actions is OFF"; Fix = "/settings/actions"
+     Need = "/actions/permissions"; Admin = $true
+     Test = { param($r, $a) Read-Answer $a { param($b) $b.enabled } } }
   @{ Group = "Features"; Id = "Issues"; Label = "Issues"; Default = "on"
      On = "Issues is ON"; Off = "Issues is OFF"; Fix = "/settings#features"
      Test = { param($r, $a) $r.hasIssuesEnabled } }
@@ -154,6 +327,13 @@ $Checks = @(
        # Default setup, or a workflow of its own (advanced setup)
        if (@($r.Workflows -match 'codeql').Count) { return $true }
        Read-Answer $a { param($b) $b.state -eq "configured" } } }
+  @{ Group = "Security"; Id = "CodeQLHealth"; Label = "CodeQL analysis health"; Default = "on"; OnOnly = $true
+     On = "CodeQL analyses healthy"; Off = "CodeQL analysis needs attention"; Fix = "/security/code-scanning/tools"
+     Need = "/code-scanning/analyses?tool_name=CodeQL&ref=refs%2Fheads%2F{q}&per_page=100"
+     Test = { param($r, $a) Read-CodeQLHealth $r $a $answers[(Get-ApiPath $r "/code-scanning/default-setup")] $codeqlWorkflowResults[$r.nameWithOwner] } }
+  @{ Group = "Security"; Id = "ActionsHealth"; Label = "Actions workflow health"; Default = "on"; OnOnly = $true
+     On = "Latest workflows healthy"; Off = "Latest workflows need attention"; Fix = "/actions"
+     Test = { param($r, $a) Read-WorkflowHealth $workflowResults[$r.nameWithOwner] } }
   @{ Group = "Security"; Id = "PrivateReporting"; Label = "Private vulnerability reporting"; Default = "on"
      On = "Private vulnerability reporting is ON"; Off = "Private vulnerability reporting is OFF"; Fix = "/settings/security_analysis"
      Need = "/private-vulnerability-reporting"; Public = $true
@@ -351,7 +531,7 @@ function Read-List($Header, $Rows, $State) {
 
 function Get-NextState([string]$State, $Check) {
   if ($State -eq "ignore") { return "on" }
-  if ($State -eq "on" -and -not $Check.IsCount) { return "off" }
+  if ($State -eq "on" -and -not ($Check.IsCount -or $Check.OnOnly)) { return "off" }
   return "ignore"
 }
 
@@ -363,33 +543,71 @@ function Get-CheckMark {
 
 # Returns the new choices, or nothing when cancelled with Esc
 function Show-Menu($Current) {
-  $Wanted = $Current.Clone()
+  $Wanted = $Current.Checks.Clone()
+  $filters = $Current.Filters.Clone()
+  $expected = $Current.ExpectedDefaultBranch
+  $message = ""
   $marks = @{ on = "[$(Get-CheckMark)]", "Green"; off = "[X]", "Red"; ignore = "[ ]", "DarkGray" }
-  $header = @(
-    @{ Parts = $marks.on + " should be on   ", "Gray" + $marks.off + " should be off   ", "Gray" + $marks.ignore + " ignore", "Gray" }
-    Format-Keys "up/down = move", "space = change (on a title: whole group)", "D = defaults", "enter = save and run", "esc = cancel"
-  )
   $state = @{ Pos = 0; Top = 0 }
   while ($true) {
-    $rows = @(foreach ($g in ($Checks.Group | Select-Object -Unique)) {
-      @{ Text = $g; Color = "Cyan"; Item = @($Checks | Where-Object { $_.Group -eq $g }) }
-      foreach ($c in $Checks) {
-        if ($c.Group -ne $g) { continue }
-        $mark, $color = $marks[$Wanted[$c.Id]]
-        $labelColor = if ($mark -eq "[ ]") { "DarkGray" } else { "Gray" }
-        @{ Parts = "  $mark ", $color, $c.Label, $labelColor; Item = @($c) }
+    $header = @(
+      @{ Parts = $marks.on + " should be on   ", "Gray" + $marks.off + " should be off   ", "Gray" + $marks.ignore + " ignore", "Gray" }
+      Format-Keys "up/down = move", "space = change", "E = edit branch", "D = defaults", "enter = save and run", "esc = cancel"
+      @{ Text = $message; Color = "Yellow" }
+    )
+    $rows = @(
+      @{ Text = "Repository filters (include/exclude)"; Color = "Cyan"; Fixed = $true }
+      foreach ($key in $FilterLabels.Keys) {
+        $mark, $color = if ($filters[$key]) { $marks.on } else { $marks.ignore }
+        @{ Parts = "  $mark ", $color, $FilterLabels[$key], "Gray"; Filter = $key }
       }
-    })
-    switch (Read-List $header $rows $state) {
-      "D" { foreach ($c in $Checks) { $Wanted[$c.Id] = $c.Default } }
-      "Spacebar" {
-        $members = $rows[$state.Pos].Item
-        $next = Get-NextState $Wanted[$members[0].Id] $members[0]
-        foreach ($c in $members) {
-          $Wanted[$c.Id] = if ($c.IsCount -and $next -eq "off") { "ignore" } else { $next }
+      @{ Text = "Expected default branch: $expected"; Color = "Cyan"; EditBranch = $true }
+      foreach ($g in ($Checks.Group | Select-Object -Unique)) {
+        @{ Text = $g; Color = "Cyan"; Item = @($Checks | Where-Object { $_.Group -eq $g }) }
+        foreach ($c in $Checks) {
+          if ($c.Group -ne $g) { continue }
+          $mark, $color = $marks[$Wanted[$c.Id]]
+          $labelColor = if ($mark -eq "[ ]") { "DarkGray" } else { "Gray" }
+          @{ Parts = "  $mark ", $color, $c.Label, $labelColor; Item = @($c) }
         }
       }
-      "Enter"  { return $Wanted }
+    )
+    $keyPressed = Read-List $header $rows $state
+    $row = $rows[$state.Pos]
+    $message = ""
+    if ($keyPressed -eq "E" -or ($keyPressed -eq "Spacebar" -and $row.EditBranch)) {
+      [Console]::Clear()
+      [Console]::CursorVisible = $true
+      try { $inputBranch = Read-Host "Expected branch (current: $expected; empty keeps current)" }
+      finally { [Console]::CursorVisible = $false }
+      if ($inputBranch) {
+        if (Test-BranchName $inputBranch) { $expected = $inputBranch }
+        else { $message = "Invalid Git branch name; previous value kept." }
+      }
+      continue
+    }
+    switch ($keyPressed) {
+      "D" {
+        foreach ($c in $Checks) { $Wanted[$c.Id] = $c.Default }
+        $filters = Get-FilterDefaults
+        $expected = "main"
+      }
+      "Spacebar" {
+        if ($row.Filter) { $filters[$row.Filter] = -not $filters[$row.Filter]; continue }
+        $members = $row.Item
+        if (-not $members) { continue }
+        $next = Get-NextState $Wanted[$members[0].Id] $members[0]
+        foreach ($c in $members) {
+          $Wanted[$c.Id] = if (($c.IsCount -or $c.OnOnly) -and $next -eq "off") { "ignore" } else { $next }
+        }
+      }
+      "Enter" {
+        if (-not ($filters.Public -or $filters.Private) -or -not ($filters.Active -or $filters.Archived) -or -not ($filters.Source -or $filters.Forked)) {
+          $message = "Select at least one option in each filter pair."
+          continue
+        }
+        return @{ Checks = $Wanted; Filters = $filters; ExpectedDefaultBranch = $expected }
+      }
       "Escape" { return }
     }
   }
@@ -525,7 +743,7 @@ query($owner: String!, $after: String) {
   repositoryOwner(login: $owner) {
     repositories(first: 100, after: $after, ownerAffiliations: OWNER, orderBy: {field: NAME, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
-      nodes { id name isFork isArchived }
+      nodes { id name isFork isArchived isPrivate }
     }
   }
 }
@@ -535,7 +753,7 @@ $DetailQuery = @'
 query($ids: [ID!]!) {
   nodes(ids: $ids) {
     ... on Repository {
-      name nameWithOwner description homepageUrl isPrivate isTemplate viewerCanAdminister
+      name nameWithOwner description homepageUrl isPrivate isFork isArchived isTemplate viewerCanAdminister
       hasIssuesEnabled hasPullRequestsEnabled hasDiscussionsEnabled hasSponsorshipsEnabled hasWikiEnabled hasProjectsEnabled
       hasVulnerabilityAlertsEnabled isSecurityPolicyEnabled
       repositoryTopics { totalCount }
@@ -546,9 +764,14 @@ query($ids: [ID!]!) {
       latestRelease { tagName }
       defaultBranchRef { name branchProtectionRule { id } }
       vulnerabilityAlerts(states: OPEN) { totalCount }
-      root: object(expression: "HEAD:") { ... on Tree { entries { name } } }
-      github: object(expression: "HEAD:.github") { ... on Tree { entries { name } } }
-      docs: object(expression: "HEAD:docs") { ... on Tree { entries { name } } }
+      root: object(expression: "HEAD:") { ... on Tree { entries { name type } } }
+      github: object(expression: "HEAD:.github") { ... on Tree { entries { name type } } }
+      docs: object(expression: "HEAD:docs") { ... on Tree { entries { name type } } }
+      issueForms: object(expression: "HEAD:.github/ISSUE_TEMPLATE") { ... on Tree { entries { name type } } }
+      discussionForms: object(expression: "HEAD:.github/DISCUSSION_TEMPLATE") { ... on Tree { entries { name type } } }
+      prRoot: object(expression: "HEAD:PULL_REQUEST_TEMPLATE") { ... on Tree { entries { name type } } }
+      prGitHub: object(expression: "HEAD:.github/PULL_REQUEST_TEMPLATE") { ... on Tree { entries { name type } } }
+      prDocs: object(expression: "HEAD:docs/PULL_REQUEST_TEMPLATE") { ... on Tree { entries { name type } } }
       flows: object(expression: "HEAD:.github/workflows") { ... on Tree { entries { name } } }
     }
   }
@@ -574,55 +797,157 @@ function Get-RepositoryDetail([string[]]$Ids) {
   foreach ($r in (Invoke-GraphQL $DetailQuery $batches | ForEach-Object { $_.nodes })) {
     if (-not $r) { continue }
     $branch = if ($r.defaultBranchRef) { $r.defaultBranchRef.name } else { "main" }
-    $files = @(@($r.root.entries) + @($r.github.entries) + @($r.docs.entries) | Where-Object { $_ } | ForEach-Object { $_.name })
+    $files = @(@(Get-BlobNames $r.root) + @(Get-BlobNames $r.github) + @(Get-BlobNames $r.docs))
     $flows = @($r.flows.entries | Where-Object { $_ } | ForEach-Object { $_.name })
     $r | Add-Member -NotePropertyMembers @{
-      Branch = [Uri]::EscapeDataString($branch).Replace("%2F", "/"); Files = $files; Workflows = $flows
+      Branch = [Uri]::EscapeDataString($branch).Replace("%2F", "/"); QueryBranch = [Uri]::EscapeDataString($branch); Files = $files; Workflows = $flows
     } -PassThru
   }
 }
 
 function Get-ApiPath($Repository, [string]$Need) {
-  "repos/" + $Repository.nameWithOwner + $Need.Replace("{b}", $Repository.Branch)
+  "repos/" + $Repository.nameWithOwner + $Need.Replace("{b}", $Repository.Branch).Replace("{q}", $Repository.QueryBranch)
 }
 
 # Why a check cannot apply to a repository, or nothing if it can
 function Get-Blocker($Check, $Repository) {
+  if ($Check.Id -eq "CodeQLHealth" -and -not $Repository.defaultBranchRef) { return "empty repository" }
   if ($Check.Public -and $Repository.isPrivate) { return $NeedPublic }
   if ($Check.Admin -and -not $Repository.viewerCanAdminister) { return $NeedAdmin }
+}
+
+# ---------- Health requests ----------
+
+function Complete-HealthPages($Answers, [string[]]$Paths, [string]$Collection = "") {
+  # The most recent CodeQL analysis for an obsolete language can be several pages back.
+  # Request further pages in batches and do not silently claim complete coverage at the cap.
+  $pending = @($Paths | Where-Object { $Answers[$_].Status -eq 200 })
+  foreach ($page in 1..20) {
+    $next = @()
+    foreach ($path in $pending) {
+      $answer = $Answers[$path]
+      $current = @(if ($Collection) { $answer.Body.$Collection | Where-Object { $_ } } else { $answer.Body | Where-Object { $_ } })
+      if ($page -eq 1) { $answer.Items = $current }
+      $needMore = if ($Collection) { $answer.Items.Count -lt $answer.Body.total_count } else { $current.Count -ge 100 }
+      if ($needMore) {
+        if ($page -eq 20) { $answer.Truncated = $true }
+        else { $next += $path }
+      }
+    }
+    if (-not $next.Count) { break }
+    $requests = @($next | ForEach-Object { "$_&page=$($page + 1)" })
+    $more = Invoke-All $requests
+    foreach ($path in $next) {
+      $original = $Answers[$path]
+      $result = $more["$path&page=$($page + 1)"]
+      if ($result.Status -ne 200) { $original.Truncated = $true; continue }
+      $items = @(if ($Collection) { $result.Body.$Collection | Where-Object { $_ } } else { $result.Body | Where-Object { $_ } })
+      $original.Items = @($original.Items) + $items
+      $original.Body = $result.Body
+    }
+    $pending = @($next | Where-Object { -not $Answers[$_].Truncated })
+  }
+  foreach ($path in $Paths) {
+    $answer = $Answers[$path]
+    if ($answer.Status -eq 200) {
+      if ($Collection) { $answer.Body.$Collection = @($answer.Items) }
+      else { $answer.Body = @($answer.Items) }
+    }
+  }
+}
+
+function Read-WorkflowResults($Repositories, $Answers, [bool]$AllWorkflows) {
+  $result = @{}; $codeql = @{}; $jobs = @()
+  foreach ($r in $Repositories) {
+    $all = @{ Failures = @(); Unknown = @(); WorkflowCount = 0 }
+    $code = @{ Failures = @(); Unknown = @(); WorkflowCount = 0 }
+    $result[$r.nameWithOwner] = $all; $codeql[$r.nameWithOwner] = $code
+    if (-not $r.defaultBranchRef) { $all.Unknown += "empty repository"; continue }
+    $path = Get-ApiPath $r "/actions/workflows?per_page=100"
+    $answer = $Answers[$path]
+    if ($answer.Status -ne 200) { $all.Unknown += "workflows not verified"; $code.Unknown += "CodeQL workflows not verified"; continue }
+    if ($answer.Truncated) { $all.Unknown += "workflow list incomplete"; $code.Unknown += "workflow list incomplete" }
+    foreach ($workflow in @($answer.Body.workflows | Where-Object { $_ -and $_.state -eq "active" })) {
+      $isCodeQL = "$($workflow.name) $($workflow.path)" -match "codeql|github-code-scanning"
+      if (-not ($AllWorkflows -or $isCodeQL)) { continue }
+      $jobPath = Get-ApiPath $r "/actions/workflows/$($workflow.id)/runs?branch={q}&per_page=1"
+      $jobs += @{ Repo = $r.nameWithOwner; Name = $workflow.name; CodeQL = $isCodeQL; Path = $jobPath }
+      $all.WorkflowCount++
+      if ($isCodeQL) { $code.WorkflowCount++ }
+    }
+  }
+  $runs = if ($jobs.Count) { Invoke-All @($jobs.Path | Select-Object -Unique) } else { @{} }
+  foreach ($job in $jobs) {
+    $all = $result[$job.Repo]; $code = $codeql[$job.Repo]
+    $answer = $runs[$job.Path]
+    $run = if ($answer.Status -eq 200) { @($answer.Body.workflow_runs | Where-Object { $_ }) | Select-Object -First 1 }
+    if (-not $run) { $note = "$($job.Name): no run reported on default branch" }
+    elseif ($run.status -ne "completed") { $note = "$($job.Name): latest run $($run.status)" }
+    elseif ($run.conclusion -in "failure", "timed_out", "action_required", "startup_failure") {
+      $problem = "$($job.Name): $($run.conclusion)"
+      $all.Failures += $problem
+      if ($job.CodeQL) { $code.Failures += $problem }
+      continue
+    } elseif ($run.conclusion -notin "success", "neutral", "skipped") { $note = "$($job.Name): $($run.conclusion)" }
+    else { continue }
+    $all.Unknown += $note
+    if ($job.CodeQL) { $code.Unknown += $note }
+  }
+  @{ All = $result; CodeQL = $codeql }
 }
 
 # ---------- Audit ----------
 
 # Reads GitHub and compares it with $Wanted.
 # Findings with Why are unknown; the others are different from what was chosen.
-function Read-Audit($Wanted) {
+function Read-Audit($Wanted, $Filters) {
   $active = @($Checks | Where-Object { $Wanted[$_.Id] -ne "ignore" })
   $countAlerts = "OpenAlerts" -in $active.Id
   $active = @($active | Where-Object { -not $_.IsCount })
 
   if (-not $script:Owner) { $script:Owner = (Invoke-GraphQL "query { viewer { login } }" @{}).viewer.login }
-  $repos = @(Get-RepositoryList $Owner)
+  $allRepos = @(Get-RepositoryList $Owner)
+  $repos = $allRepos
+  $script:SharedTemplates = $null; $script:SharedTemplatesUnknown = $false
+  if (@($active.Id | Where-Object { $_ -in "IssueTemplates", "DiscussionTemplates", "PullRequestTemplate" }).Count) {
+    $shared = $allRepos | Where-Object { $_.name -eq ".github" -and -not $_.isPrivate } | Select-Object -First 1
+    if ($shared) {
+      $script:SharedTemplates = Get-RepositoryDetail @($shared.id) | Select-Object -First 1
+      if (-not $script:SharedTemplates) { $script:SharedTemplatesUnknown = $true }
+    }
+  }
   if ($Repo.Count) {
     $missing = @($Repo | Where-Object { $_ -notin $repos.name })
     if ($missing.Count) { Stop-Audit "Repository not found in ${Owner}: $($missing -join ', ')" }
     $repos = @($repos | Where-Object { $_.name -in $Repo })
-  } else {
-    $repos = @($repos | Where-Object { ($IncludeForks -or -not $_.isFork) -and ($IncludeArchived -or -not $_.isArchived) })
   }
-  if (-not $repos.Count) { Stop-Audit "No repositories to check in $Owner." }
+  $repos = @($repos | Where-Object { Test-RepositoryFilter $_ $Filters })
+  if (-not $repos.Count) { return @{ Repos = @(); Findings = @(); Titles = [ordered]@{} } }
   Write-Host "Reading $($repos.Count) repositories..." -ForegroundColor DarkGray
   $found = $repos.Count
   $repos = @(Get-RepositoryDetail $repos.id)
   if ($repos.Count -lt $found) { Write-Warning "$($found - $repos.Count) repositories could not be read." }
 
+  $wantCodeQLHealth = "CodeQLHealth" -in $active.Id
+  $wantActionsHealth = "ActionsHealth" -in $active.Id
   $paths = @(foreach ($r in $repos) {
+    if ($wantCodeQLHealth -and $r.defaultBranchRef) { Get-ApiPath $r "/code-scanning/default-setup" }
+    if (($wantCodeQLHealth -or $wantActionsHealth) -and $r.defaultBranchRef) { Get-ApiPath $r "/actions/workflows?per_page=100" }
     foreach ($c in $active) {
       if ($null -ne $c.Need -and -not (Get-Blocker $c $r)) { Get-ApiPath $r $c.Need }
     }
     if ($countAlerts -and $r.viewerCanAdminister) { Get-ApiPath $r $CodeAlerts; Get-ApiPath $r $SecretAlerts }
   }) | Select-Object -Unique
   $answers = if ($paths) { Invoke-All $paths } else { @{} }
+  $workflowResults = @{}; $codeqlWorkflowResults = @{}
+  if ($wantCodeQLHealth) {
+    Complete-HealthPages $answers @($paths | Where-Object { $_ -like "*/code-scanning/analyses?*" })
+  }
+  if ($wantCodeQLHealth -or $wantActionsHealth) {
+    Complete-HealthPages $answers @($paths | Where-Object { $_ -like "*/actions/workflows?*" }) "workflows"
+    $health = Read-WorkflowResults $repos $answers $wantActionsHealth
+    $workflowResults = $health.All; $codeqlWorkflowResults = $health.CodeQL
+  }
 
   $titles = [ordered]@{}
   $findings = @(foreach ($r in $repos) {
@@ -658,12 +983,19 @@ function Read-Audit($Wanted) {
         $answer = if ($null -ne $c.Need) { $answers[(Get-ApiPath $r $c.Need)] }
         $value = & $c.Test $r $answer
       }
-      $why = if ($value -is [string]) { $value }
+      $detail = $null
+      $why = $null
+      if ($value -is [hashtable]) {
+        $detail = $value.Detail
+        $why = $value.Why
+        $value = $value.Value
+      } elseif ($value -is [string]) { $why = $value }
       if (-not $why -and [bool]$value -eq $want) { continue }
       # "new file" pages only make sense when the file is missing
       $fix = if (-not $want -and $c.Group -eq "Files") { "" } else { $c.Fix.Replace("{b}", $r.Branch) }
       $finding = [pscustomobject]($base + @{ Id = $c.Id; Url = $url + $fix; Order = 0; Rank = [Array]::IndexOf($Checks, $c) })
-      $finding.Why = $why
+      $finding.Why = if ($why) { $why -replace '[\x00-\x1f\x7f-\x9f]', " " }
+      $finding.Detail = if ($detail) { $detail -replace '[\x00-\x1f\x7f-\x9f]', " " }
       $finding
     }
   })
@@ -853,7 +1185,8 @@ function Show-Results($Data, $View) {
           }
         }
       }
-      if (-not $visible.Gaps.Count) { @{ Text = "Nothing to review."; Color = "Green"; Fixed = $true } }
+      if (-not $visible.Repos.Count) { @{ Text = "No repositories match the current filters."; Color = "Yellow"; Fixed = $true } }
+      elseif (-not $visible.Gaps.Count) { @{ Text = "Nothing to review."; Color = "Green"; Fixed = $true } }
       @{ Fixed = $true }
       if ($visible.Good.Count -and -not $View.ByRepo) {
         $good = "All good: " + (($visible.Good | ForEach-Object { $visible.Titles[$_].Label }) -join ", ")
@@ -865,7 +1198,7 @@ function Show-Results($Data, $View) {
     $keys = @(
       "enter = open"
       if ($View.ByRepo) { "R = by check" } else { "R = by repo" }
-      if ($View.Public) { "P = all repos" } else { "P = public only" }
+      if ($View.Public) { "P = saved filters" } else { "P = public only" }
       "U = update"
       if ($View.CanMenu) { "M = menu" }
       "esc = quit"
@@ -880,7 +1213,7 @@ function Show-Results($Data, $View) {
     elseif ($pressed -eq "U") { return "update" }
     elseif ($pressed -eq "M" -and $View.CanMenu) { return "menu" }
     elseif ($pressed -eq "R") { $View.ByRepo = -not $View.ByRepo; $View.Main = @{ Pos = 0; Top = 0 } }
-    elseif ($pressed -eq "P") { $View.Public = -not $View.Public; $View.Main = @{ Pos = 0; Top = 0 } }
+    elseif ($pressed -eq "P") { $View.Public = -not $View.Public; $View.Main = @{ Pos = 0; Top = 0 }; return "update" }
     elseif ($pressed -in "Enter", "RightArrow") {
       $item = $rows[$View.Main.Pos].Item
       if ($item) { Show-Detail $Data $View $item.Kind $item.Key }
@@ -894,16 +1227,32 @@ $folder = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $configPath = Join-Path $folder "repo-audit.json"
 
 function Read-Settings {
-  $settings = @{ Checks = @{}; IgnoreRepos = @() }
+  $settings = @{ Checks = @{}; IgnoreRepos = @(); Filters = (Get-FilterDefaults); ExpectedDefaultBranch = "main" }
   foreach ($c in $Checks) { $settings.Checks[$c.Id] = $c.Default }
   if (Test-Path -LiteralPath $configPath) {
     try { $saved = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json }
     catch { Stop-Audit "Invalid JSON in $configPath" }
     foreach ($p in $saved.PSObject.Properties) {
       if ($p.Name -eq "IgnoreRepos") { $settings.IgnoreRepos = @($p.Value | Where-Object { $_ }); continue }
+      if ($p.Name -eq "Filters") {
+        foreach ($key in $FilterLabels.Keys) {
+          $property = $p.Value.PSObject.Properties[$key]
+          if ($null -ne $property) {
+            if ($property.Value -isnot [bool]) { Stop-Audit "repo-audit.json: Filters.$key must be true or false" }
+            $settings.Filters[$key] = $property.Value
+          }
+        }
+        continue
+      }
+      if ($p.Name -eq "ExpectedDefaultBranch") {
+        if (-not (Test-BranchName $p.Value)) { Stop-Audit "repo-audit.json: invalid ExpectedDefaultBranch" }
+        $settings.ExpectedDefaultBranch = $p.Value
+        continue
+      }
       if ($p.Name -notin $Checks.Id) { Write-Warning "Unknown check in repo-audit.json: $($p.Name)"; continue }
       if ($p.Value -notin "on", "off", "ignore") { Stop-Audit "repo-audit.json: $($p.Name) must be on, off or ignore" }
-      $settings.Checks[$p.Name] = "$($p.Value)".ToLower()
+      $check = $Checks | Where-Object { $_.Id -eq $p.Name } | Select-Object -First 1
+      $settings.Checks[$p.Name] = if (($check.OnOnly -or $check.IsCount) -and $p.Value -eq "off") { "ignore" } else { "$($p.Value)".ToLower() }
     }
   }
   $settings
@@ -913,7 +1262,9 @@ function Save-Settings {
   $save = [ordered]@{}
   foreach ($c in $Checks) { $save[$c.Id] = $Settings.Checks[$c.Id] }
   $save["IgnoreRepos"] = @($Settings.IgnoreRepos)
-  $save | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding ASCII
+  $save["Filters"] = $Settings.Filters
+  $save["ExpectedDefaultBranch"] = $Settings.ExpectedDefaultBranch
+  $save | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $configPath -Encoding UTF8
 }
 
 # ---------- Start ----------
@@ -924,6 +1275,7 @@ if ($Uninstall -and "$($MyInvocation.Line) $([Environment]::GetCommandLineArgs()
 }
 if ($Install -or $Uninstall) { Invoke-Setup $Uninstall; return }
 
+if ($PublicOnly -and $PrivateOnly) { Stop-Audit "Choose either -PublicOnly or -PrivateOnly, not both." }
 $Only = Split-List $Only
 $Skip = Split-List $Skip
 $Repo = Split-List $Repo
@@ -961,8 +1313,15 @@ try {
   $data = $null
   while ($true) {
     if ($askFirst) {
-      $chosen = Use-Screen { Show-Menu $Settings.Checks }
-      if ($chosen) { $Settings.Checks = $chosen; Save-Settings; $data = $null }
+      $chosen = Use-Screen { Show-Menu $Settings }
+      if ($chosen) {
+        $Settings.Checks = $chosen.Checks
+        $Settings.Filters = $chosen.Filters
+        $Settings.ExpectedDefaultBranch = $chosen.ExpectedDefaultBranch
+        Save-Settings
+        $view.Public = [bool]$PublicOnly
+        $data = $null
+      }
       elseif (-not $data) { Write-Host "Cancelled."; return }
       $askFirst = $false
     }
@@ -976,7 +1335,8 @@ try {
         if ($c.Id -in $Skip) { $wanted[$c.Id] = "ignore" }
       }
       if (-not @($wanted.Values | Where-Object { $_ -ne "ignore" }).Count) { Stop-Audit "Nothing selected. Use -Menu to choose what to check." }
-      $data = Read-Audit $wanted
+      $effective = Get-EffectiveFilters $Settings.Filters $view.Public ([bool]$Repo.Count)
+      $data = Read-Audit $wanted $effective
     }
     if ($List -or -not $interactive) { Write-Report (Select-Visible $data $view.Public); return }
 

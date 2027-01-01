@@ -56,7 +56,13 @@ The first run opens a menu:
 | `[X]` | should be off or absent | on or present |
 | `[ ]` | ignore | not checked |
 
-Your choice is saved in `repo-audit.json`, next to the script. Press `M` in the results to change it.
+Your choices are saved in `repo-audit.json`, next to the script. Press `M` in the results to change them. Existing 1.0 settings and ignored repositories are preserved.
+
+The menu also lets you independently include or exclude public, private, active, archived, source and forked repositories. By default, public/private and active/source repositories are included; archived repositories and forks are excluded. At least one choice from each pair is needed.
+
+Select **Expected default branch** and press Space (or press `E`) to edit the branch name. The default is `main`; repositories with another default branch are listed by the `DefaultBranch` check with the actual and expected names. Press `D` to restore defaults.
+
+The screenshots above are from the previous version.
 
 ## Results 📋
 
@@ -70,7 +76,7 @@ Open a check to see the link that fixes it in each repository:
 |---|---|
 | `Enter` | Open a check and see the link for each repository. `Ctrl`+click a link, or press `Enter` on it, to open the page |
 | `R` | Switch between by check and by repository |
-| `P` | Show only public repositories, or all |
+| `P` | Show only public repositories, or restore the saved filters |
 | `I` | Ignore a repository (inside a check). Undo it in *Ignored repositories* |
 | `U` | Read GitHub again, after you fix something |
 | `M` | Change what is checked |
@@ -83,7 +89,8 @@ Open a check to see the link that fixes it in each repository:
 | `-Repo my-app,my-site` | Check only these repositories |
 | `-Only README,CodeQL` | Run only these checks |
 | `-Skip Sponsorships` | Skip these checks |
-| `-PublicOnly` | Start with only public repositories |
+| `-PublicOnly` | Start with only public repositories (overrides the saved visibility filter) |
+| `-PrivateOnly` | Audit only private repositories (overrides the saved visibility filter) |
 | `-List` | Print the full list with links instead of the screen |
 | `-Menu` | Open the menu first |
 | `-Owner my-org` | Check another user or organization |
@@ -99,15 +106,17 @@ When the output is not an interactive terminal, the full list is printed automat
 
 | Group | Ids |
 |---|---|
-| About | `Description` `Topics` `Website` `Template`* |
-| Files | `README` `License` `CodeOfConduct` `Contributing` `SecurityPolicy` `Funding` |
-| Features | `Issues` `PullRequests`* `Discussions` `Sponsorships` `Wiki`† `Projects`† |
+| About | `Description` `Topics` `Website` `Template`* `DefaultBranch` |
+| Files | `README` `License` `CodeOfConduct` `Contributing` `SecurityPolicy` `Funding` `Citation`* `IssueTemplates` `DiscussionTemplates`* `PullRequestTemplate` `Changelog`* `Gitignore`* `EditorConfig`* `DependabotConfig`* |
+| Features | `Issues` `PullRequests`* `Discussions` `Sponsorships` `Wiki`† `Projects`† `HasActions`* |
 | Releases | `Release` `ImmutableReleases` |
-| Security | `CodeQL` `PrivateReporting` `DependabotAlerts` `DependabotUpdates` `SecretScanning` `PushProtection` `BranchProtection` `ActionsReadOnly` `OpenAlerts` |
+| Security | `CodeQL` `CodeQLHealth` `ActionsHealth` `PrivateReporting` `DependabotAlerts` `DependabotUpdates` `SecretScanning` `PushProtection` `BranchProtection` `ActionsReadOnly` `OpenAlerts` |
 
 By default everything should be on, except * (ignored) and † (should be off).
 
-A new check is accepted when it is on/off or present/missing, can be read from the GitHub API, and has a page where it can be fixed.
+The health checks can be enabled or ignored. Template checks consider supported local locations and inherited templates from a public account-level `.github` repository. A configuration file alone is not an issue template. Templates for disabled features are not applicable. File checks test presence, not the contents or schema of the file.
+
+`-Repo` can explicitly select archived repositories or forks even when excluded by the saved menu; command-line filters still take precedence.
 
 ## Not verified ❔
 
@@ -120,8 +129,17 @@ When GitHub does not give an answer, the repository goes to **Not verified** ins
 
 - **Read-only:** it never changes a repository.
 - **Your token:** it is read from `gh`, kept in memory and sent only to `api.github.com`.
-- **CodeQL:** counts as on with the default setup, or with a workflow file that has `codeql` in its name.
+- **CodeQL:** the existing check detects configuration; `CodeQLHealth` separately inspects the latest reported analyses per category on the default branch, warnings/errors, obsolete default-setup languages and recognizable CodeQL workflow failures. GitHub may not expose every diagnostic from its tools status page. Missing permission, incomplete data and pending runs can be shown as Not verified.
+- **Actions health:** checks the most recent reported run on the default branch for each active workflow. This can add API requests for repositories with many workflows.
 - **GitHub Enterprise Server** is not supported.
+
+## Testing
+
+Run the offline regression tests in either Windows PowerShell 5.1 or PowerShell 7:
+
+```powershell
+.\tests\repo-audit.tests.ps1
+```
 
 ## License 📄
 
