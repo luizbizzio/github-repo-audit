@@ -91,6 +91,21 @@ try {
   Assert-Equal ((Read-CodeQLHealth $repository @{ Status = 403 } $setup $flows) -is [string]) $true 'no permission unknown'
   $flows.Failures += 'Lint: failure'
   Assert-Equal (Read-WorkflowHealth $flows).Value $false 'workflow failure'
+
+  $summaryData = @{
+    Repos = @(
+      [pscustomobject]@{ nameWithOwner = 'example/one'; isPrivate = $false }
+      [pscustomobject]@{ nameWithOwner = 'example/two'; isPrivate = $false }
+    )
+    Findings = @([pscustomobject]@{ Id = 'CodeQLHealth'; Repo = 'example/two'; Name = 'two'; Private = $false; Why = 'no access' })
+    Titles = [ordered]@{ CodeQLHealth = @{ Label = 'CodeQL health' } }
+  }
+  Assert-Equal (Select-Visible $summaryData $false).Good.Count 0 'partially unverified is not all good'
+  $summaryData.Findings = @()
+  Assert-Equal (Select-Visible $summaryData $false).Good.Count 1 'all verified is good'
+  $summaryData.Repos = @()
+  Assert-Equal (Select-Visible $summaryData $false).Good.Count 0 'no repositories is not all good'
+
 } finally {
   Remove-Item -LiteralPath $configPath -ErrorAction SilentlyContinue
 }

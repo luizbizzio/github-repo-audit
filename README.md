@@ -62,7 +62,7 @@ The menu also lets you independently include or exclude public, private, active,
 
 Select **Expected default branch** and press Space (or press `E`) to edit the branch name. The default is `main`; repositories with another default branch are listed by the `DefaultBranch` check with the actual and expected names. Press `D` to restore defaults.
 
-The screenshots above are from the previous version.
+The menu screenshot reflects version 1.1.0; the results screenshots are from the previous version.
 
 ## Results 📋
 

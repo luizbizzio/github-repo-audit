@@ -1020,8 +1020,8 @@ function Select-Visible($Data, [bool]$Public) {
   @{
     Titles = $Data.Titles; Repos = $repos; Gaps = $gaps; Unknown = $unknown; ByCheck = $byCheck; UnknownBy = $unknownBy
     ToReview = @($Data.Titles.Keys | Where-Object { $byCheck[$_].Count })
-    # Unknown everywhere is not good, it is unknown
-    Good = @($Data.Titles.Keys | Where-Object { -not $byCheck[$_].Count -and $unknownBy[$_].Count -lt [Math]::Max($repos.Count, 1) })
+    # Only call a check good when at least one repository was inspected and none is unknown.
+    Good = @($Data.Titles.Keys | Where-Object { $repos.Count -gt 0 -and -not $byCheck[$_].Count -and -not $unknownBy[$_].Count })
   }
 }
 
