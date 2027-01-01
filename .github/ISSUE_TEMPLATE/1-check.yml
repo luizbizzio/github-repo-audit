@@ -1,0 +1,18 @@
+name: Wrong check result
+description: A check says something different from what GitHub shows.
+labels:
+  - bug
+body:
+  - type: input
+    id: check
+    attributes:
+      label: Check
+      placeholder: CodeQLHealth
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What does the audit say, and what does GitHub show?
+    validations:
+      required: true

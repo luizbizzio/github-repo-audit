@@ -1,0 +1,34 @@
+name: The script fails
+description: An error, or a screen that does not work.
+labels:
+  - bug
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected and what happened instead. Screenshots help.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: PowerShell and GitHub CLI versions
+      description: Run `$PSVersionTable.PSVersion` and `gh --version`.
+      placeholder: PowerShell 7.5, gh 2.83
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: '**Remove tokens and private repository names.**'
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: repo-audit.json
+      description: Optional. Your choices, in the file next to the script. Remove private repository names.
+      render: json
