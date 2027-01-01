@@ -15,7 +15,6 @@ function Assert-Equal($Actual, $Expected, [string]$Case) {
   if ($Actual -cne $Expected) { throw "${Case}: expected '$Expected', got '$Actual'" }
 }
 
-$CommandFilters = @{}
 $filters = Get-FilterDefaults
 $sample = [pscustomobject]@{ isPrivate = $true; isArchived = $false; isFork = $false }
 Assert-Equal (Test-RepositoryFilter $sample $filters) $true 'private source included by default'

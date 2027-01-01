@@ -330,10 +330,10 @@ $Checks = @(
   @{ Group = "Security"; Id = "CodeQLHealth"; Label = "CodeQL analysis health"; Default = "on"; OnOnly = $true
      On = "CodeQL analyses healthy"; Off = "CodeQL analysis needs attention"; Fix = "/security/code-scanning/tools"
      Need = "/code-scanning/analyses?tool_name=CodeQL&ref=refs%2Fheads%2F{q}&per_page=100"
-     Test = { param($r, $a) Read-CodeQLHealth $r $a $answers[(Get-ApiPath $r "/code-scanning/default-setup")] $codeqlWorkflowResults[$r.nameWithOwner] } }
+     Test = { param($r, $a, $context) Read-CodeQLHealth $r $a $context.Answers[(Get-ApiPath $r "/code-scanning/default-setup")] $context.CodeQL[$r.nameWithOwner] } }
   @{ Group = "Security"; Id = "ActionsHealth"; Label = "Actions workflow health"; Default = "on"; OnOnly = $true
      On = "Latest workflows healthy"; Off = "Latest workflows need attention"; Fix = "/actions"
-     Test = { param($r, $a) Read-WorkflowHealth $workflowResults[$r.nameWithOwner] } }
+     Test = { param($r, $a, $context) Read-WorkflowHealth $context.Actions[$r.nameWithOwner] } }
   @{ Group = "Security"; Id = "PrivateReporting"; Label = "Private vulnerability reporting"; Default = "on"
      On = "Private vulnerability reporting is ON"; Off = "Private vulnerability reporting is OFF"; Fix = "/settings/security_analysis"
      Need = "/private-vulnerability-reporting"; Public = $true
@@ -939,14 +939,14 @@ function Read-Audit($Wanted, $Filters) {
     if ($countAlerts -and $r.viewerCanAdminister) { Get-ApiPath $r $CodeAlerts; Get-ApiPath $r $SecretAlerts }
   }) | Select-Object -Unique
   $answers = if ($paths) { Invoke-All $paths } else { @{} }
-  $workflowResults = @{}; $codeqlWorkflowResults = @{}
+  $context = @{ Answers = $answers; Actions = @{}; CodeQL = @{} }
   if ($wantCodeQLHealth) {
     Complete-HealthPages $answers @($paths | Where-Object { $_ -like "*/code-scanning/analyses?*" })
   }
   if ($wantCodeQLHealth -or $wantActionsHealth) {
     Complete-HealthPages $answers @($paths | Where-Object { $_ -like "*/actions/workflows?*" }) "workflows"
     $health = Read-WorkflowResults $repos $answers $wantActionsHealth
-    $workflowResults = $health.All; $codeqlWorkflowResults = $health.CodeQL
+    $context.Actions = $health.All; $context.CodeQL = $health.CodeQL
   }
 
   $titles = [ordered]@{}
@@ -981,7 +981,7 @@ function Read-Audit($Wanted, $Filters) {
       $value = Get-Blocker $c $r
       if (-not $value) {
         $answer = if ($null -ne $c.Need) { $answers[(Get-ApiPath $r $c.Need)] }
-        $value = & $c.Test $r $answer
+        $value = & $c.Test $r $answer $context
       }
       $detail = $null
       $why = $null
